@@ -147,6 +147,34 @@ class CustomerCacheTest(unittest.TestCase):
         self.assertEqual(set(people_map['aaa'].keys()), {'file'})
         self.assertNotIn('sha256', people_map['aaa'])
 
+    def test_backdrop_is_exported_additively_and_validated(self):
+        base = {'tmdbId': 7, 'type': 'movie', 'title': 'The Yeti', 'year': '2020', 'posterPath': '/poster.jpg'}
+        # New field: only a plain TMDB image path is accepted, everything else becomes ''.
+        self.assertEqual(compact(dict(base, backdropPath='/wide.jpg'))['backdrop'], '/wide.jpg')
+        self.assertEqual(compact(base)['backdrop'], '')
+        for bad in ('https://evil.example/x.jpg', '/a/b.jpg', '/x.jpg?token=1', 'wide.jpg', '/x.gif', None, 5):
+            self.assertEqual(compact(dict(base, backdropPath=bad))['backdrop'], '', bad)
+        # Additive: every field the player already reads is still there with the same value.
+        old = compact(base)
+        self.assertEqual(old['poster'], '/poster.jpg')
+        self.assertEqual(old['title'], 'The Yeti')
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp)
+            e = dict(base, originalTitle='The Yeti', voteAverage=6.1, voteCount=300, genres=['Horror'],
+                     backdropPath='/wide.jpg', stream_url='DO_NOT_EXPORT')
+            (d / 'meta.json').write_text(json.dumps({'entries': {'movie:7': e}}))
+            (d / 'index.json').write_text(json.dumps({'metaFile': 'data/meta.json', 'byId': {'one:movie:9': 'movie:7'},
+                                                      'byTitle': {'movie|the yeti|2020': 'movie:7'}}))
+            m = export(d)
+            found = []
+            for v in m['maps']['meta']['chunks'].values():
+                raw = (d / 'client-v1' / v['file']).read_bytes()
+                self.assertNotIn(b'DO_NOT_EXPORT', raw)
+                found += [x for x in json.loads(raw)['items'].values() if x.get('title') == 'The Yeti']
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]['backdrop'], '/wide.jpg')
+            self.assertEqual(found[0]['poster'], '/poster.jpg')
+
     def test_stale_credits_need_refresh(self):
         now = datetime.now(timezone.utc)
         # Complete text already counts as current even without detailsRev (no mass refresh).

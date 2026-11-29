@@ -23,6 +23,8 @@ echo "== adult covers TPDB (mocked API) =="
 python3 test_adult_tpdb.py
 echo "== adult covers StashDB fallback (mocked API) =="
 python3 test_adult_stashdb.py
+echo "== adult names: cleaning, variants, strict acceptance, one-time retry (mocked API) =="
+python3 test_adult_names.py
 echo "== adult job: commit/push robustness (local git only) =="
 bash ./test_git_publish.sh
 echo "== adult job: workflow structure =="

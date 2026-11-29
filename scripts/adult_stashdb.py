@@ -7,8 +7,12 @@ never overwrites a TPDB match, never logs the API key or titles.
 
 StashDB's public GraphQL API is scene-only (no movie search), so a hit
 is always source=stashdb-scene. A miss is stored as
-titles[key].fallback.stashdb = {status, checkedAt} and retried after
-FALLBACK_RETRY_DAYS.
+titles[key].fallback.stashdb = {status, checkedAt, clean} and retried after
+FALLBACK_RETRY_DAYS, or earlier once when the name cleaning got better
+(clean < adult_names.CLEAN_VERSION and the new variants ask something new).
+
+The same code serves other stash-box instances (same GraphQL schema) under their own
+fallback key, e.g. FansDB: fb_key="fansdb" -> source "fansdb-scene".
 """
 from __future__ import annotations
 
@@ -20,9 +24,11 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+import adult_names as N
 import adult_tpdb as T
 
 API = "https://stashdb.org/graphql"
+FANSDB_API = "https://fansdb.cc/graphql"
 SEARCH_LIMIT = 8
 FALLBACK_RETRY_DAYS = 30
 HTTP_TIMEOUT = 20
@@ -231,79 +237,124 @@ def scenes_from(body: Any) -> list[dict]:
     return out
 
 
-def lookup_title(client: StashdbClient, aq: dict, now_iso: str) -> Optional[dict]:
+def stash_terms(aq: dict) -> list[str]:
+    """Free-text search terms of a query or variant spec (scene search, no kinds)."""
+    if aq.get("date"):
+        return [f"{aq['left']} {aq['right']}".strip()]
+    if aq.get("plan"):
+        return [t for kind, t in aq["plan"] if kind == "scene"]
+    return [aq["q"]]
+
+
+def lookup_title(client: StashdbClient, aq: dict, now_iso: str, variants: Any = (), skip_base: bool = False,
+                 fb_key: str = "stashdb") -> Optional[dict]:
     """Match record, miss record (status=miss only; caller writes fallback), or None on error."""
-    body = client.search_scenes(aq["q"])
-    if body is None:
+    runs = [(aq, "")] + [(v, str(v.get("label") or "variant")) for v in variants or ()]
+    asked: set = {T.norm(aq["q"])} if skip_base else set()
+    failed = False
+    for spec, via in runs:
+        if not via and skip_base:
+            continue
+        for term in stash_terms(spec):
+            if not term or T.norm(term) in asked:
+                continue
+            asked.add(T.norm(term))
+            body = client.search_scenes(term)
+            if body is None:
+                failed = True
+                continue
+            hit = T.pick_confident(spec, {"data": scenes_from(body)}, "scene")
+            if hit:
+                rec = T.build_match(hit, "scene", T.score_hit(spec, hit, "scene"), now_iso)
+                rec["source"] = f"{fb_key}-scene"
+                rec["stashId"] = str(hit.get("id") or "")[:64]
+                rec["tpdbId"] = ""
+                rec["clean"] = N.CLEAN_VERSION
+                if via:
+                    rec["via"] = via
+                return rec
+    if failed:
         return None
-    rows = scenes_from(body)
-    hit = T.pick_confident(aq, {"data": rows}, "scene")
-    if not hit:
-        return {"status": "miss", "checkedAt": now_iso}
-    rec = T.build_match(hit, "scene", T.score_hit(aq, hit, "scene"), now_iso)
-    rec["source"] = "stashdb-scene"
-    rec["stashId"] = str(hit.get("id") or "")[:64]
-    rec["tpdbId"] = ""
-    return rec
+    return {"status": "miss", "checkedAt": now_iso}
 
 
-def stashdb_due(rec: Any, now: datetime) -> bool:
+def stashdb_due(rec: Any, now: datetime, fb_key: str = "stashdb") -> bool:
     """True when this cache row is a TPDB miss that StashDB should (re)try."""
     if not isinstance(rec, dict) or rec.get("status") != "miss":
         return False
     fb = rec.get("fallback") if isinstance(rec.get("fallback"), dict) else {}
-    st = fb.get("stashdb") if isinstance(fb.get("stashdb"), dict) else None
+    st = fb.get(fb_key) if isinstance(fb.get(fb_key), dict) else None
     if not st:
         return True
     return T.is_expired(st.get("checkedAt"), now, FALLBACK_RETRY_DAYS)
 
 
-def pending_stashdb(titles: dict, cache_titles: dict, now: datetime) -> list[dict]:
-    """Unique non-junk queries whose cache row is a due TPDB miss. Newest stream id first."""
+def pending_stashdb(titles: dict, cache_titles: dict, now: datetime, fb_key: str = "stashdb",
+                    sites: Optional[frozenset] = None) -> list[dict]:
+    """Unique non-junk queries whose cache row is a due TPDB miss. Newest stream id first.
+    Each carries `variants`; skip_base=True when this source already asked the first-pass
+    search and only better variants are new."""
     best: dict[str, tuple] = {}
+    if sites is None:
+        sites = T.known_sites(cache_titles)
     for key, name in titles.items():
         aq = T.adult_query(name)
         if T.junk_query(aq):
             continue
         rec = cache_titles.get(aq["key"])
-        if not stashdb_due(rec, now):
+        if not isinstance(rec, dict) or rec.get("status") != "miss":
+            continue
+        fb = rec.get("fallback") if isinstance(rec.get("fallback"), dict) else {}
+        st = fb.get(fb_key) if isinstance(fb.get(fb_key), dict) else None
+        if stashdb_due(rec, now, fb_key):
+            cand = dict(aq, variants=N.variants(name, sites))
+        elif st and int(st.get("clean") or 1) < N.CLEAN_VERSION:
+            nv = [v for v in N.variants(name, sites) if any(T.norm(t) != T.norm(aq["q"]) for t in stash_terms(v))]
+            if not nv:
+                continue
+            cand = dict(aq, variants=nv, skip_base=True)
+        else:
             continue
         try:
             sid = int(key.rsplit(":", 1)[-1])
         except ValueError:
             sid = 0
         if aq["key"] not in best or sid > best[aq["key"]][0]:
-            best[aq["key"]] = (sid, aq)
-    return [aq for _, aq in sorted(best.values(), key=lambda x: -x[0])]
+            best[aq["key"]] = (sid, cand)
+    return [c for _, c in sorted(best.values(), key=lambda x: -x[0])]
 
 
-def record_stashdb_miss(rec: dict, now_iso: str) -> dict:
-    """Keep the TPDB miss, add fallback.stashdb.checkedAt (does not change rec['checkedAt'])."""
+def record_stashdb_miss(rec: dict, now_iso: str, fb_key: str = "stashdb") -> dict:
+    """Keep the TPDB miss, add fallback.<fb_key>.checkedAt (does not change rec['checkedAt'])."""
     out = dict(rec)
     fb = dict(out["fallback"]) if isinstance(out.get("fallback"), dict) else {}
-    fb["stashdb"] = {"status": "miss", "checkedAt": now_iso}
+    fb[fb_key] = {"status": "miss", "checkedAt": now_iso, "clean": N.CLEAN_VERSION}
     out["fallback"] = fb
     return out
 
 
-def remaining_from(tpdb: Optional[T.TpdbClient], default_max: int, default_budget_sec: float) -> tuple[int, float]:
+def remaining_from(tpdb: Any, default_max: int, default_budget_sec: float) -> tuple[int, float]:
+    """What is left of the shared request cap / time budget after another client (TPDB or StashDB)."""
     if tpdb is None:
         return default_max, default_budget_sec
     left = max(0, tpdb.left())
     try:
-        remain = max(0.0, tpdb._deadline - tpdb._clock())
+        if hasattr(tpdb, "remaining_sec"):
+            remain = tpdb.remaining_sec()
+        else:
+            remain = max(0.0, tpdb._deadline - tpdb._clock())
     except Exception:
         remain = default_budget_sec
     return left, remain
 
 
-def apply_result(cache_titles: dict, key: str, rec: dict, now_iso: str) -> str:
+def apply_result(cache_titles: dict, key: str, rec: dict, now_iso: str, fb_key: str = "stashdb") -> str:
     """Write a lookup result into the cache. Returns 'match', 'miss', or 'failed' (unused)."""
     if rec.get("status") == "match":
         cache_titles[key] = rec
         return "match"
     prev = cache_titles.get(key) if isinstance(cache_titles.get(key), dict) else {"status": "miss", "checkedAt": now_iso}
-    cache_titles[key] = record_stashdb_miss(prev, now_iso)
+    cache_titles[key] = record_stashdb_miss(prev, now_iso, fb_key)
     return "miss"
 
 
@@ -322,24 +373,26 @@ def maybe_client(token: Optional[str], max_requests: int, budget_sec: float,
 
 
 def run_fallback(cache: dict, titles: dict, client: StashdbClient, now: datetime, now_iso: str,
-                 stats: dict) -> None:
+                 stats: dict, fb_key: str = "stashdb", stat_prefix: str = "stashdb") -> None:
     """Ask due misses. Raises T.StopRun when the shared cap/budget is spent."""
-    todo = pending_stashdb(titles, cache["titles"], now)
-    stats["stashdbPending"] = len(todo)
+    todo = pending_stashdb(titles, cache["titles"], now, fb_key)
+    stats[f"{stat_prefix}Pending"] = len(todo)
+    label = "StashDB" if fb_key == "stashdb" else fb_key
     if not todo:
-        log("Keine offenen ThePornDB-Fehlversuche für StashDB.")
+        log(f"Keine offenen ThePornDB-Fehlversuche für {label}.")
         return
-    log(f"{len(todo)} ThePornDB-Fehlversuche offen, höchstens {client.max_requests} Anfragen für StashDB.")
+    log(f"{len(todo)} ThePornDB-Fehlversuche offen, höchstens {client.max_requests} Anfragen für {label}.")
     for aq in todo:
         if client.left() <= 0:
             raise T.StopRun("cap")
-        rec = lookup_title(client, aq, now_iso)
-        stats["stashdbAsked"] += 1
+        rec = lookup_title(client, aq, now_iso, variants=aq.get("variants") or (),
+                           skip_base=bool(aq.get("skip_base")), fb_key=fb_key)
+        stats[f"{stat_prefix}Asked"] += 1
         if rec is None:
-            stats["stashdbFailed"] += 1
+            stats[f"{stat_prefix}Failed"] += 1
             continue
-        kind = apply_result(cache["titles"], aq["key"], rec, now_iso)
+        kind = apply_result(cache["titles"], aq["key"], rec, now_iso, fb_key)
         if kind == "match":
-            stats["stashdbMatched"] += 1
+            stats[f"{stat_prefix}Matched"] += 1
         else:
-            stats["stashdbMissed"] += 1
+            stats[f"{stat_prefix}Missed"] += 1

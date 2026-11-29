@@ -41,6 +41,9 @@ from typing import Any, Callable, Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from title import clean  # noqa: E402
+import adult_names as N  # noqa: E402
+
+CLEAN_VERSION = N.CLEAN_VERSION
 
 API_BASE = "https://api.theporndb.net"
 TITLES_FILE = "adult-titles.json"
@@ -110,13 +113,38 @@ def junk_query(aq: dict) -> bool:
     return any(_JUNK_TOKEN.fullmatch(t) for t in aq["key"].split())
 
 
+_YEAR_TOKEN = re.compile(r"(?:19|20)\d{2}")
+
+
+def _numbers(n: str) -> list[str]:
+    nums = [str(int(t)) for t in n.split() if t.isdigit() and not _YEAR_TOKEN.fullmatch(t)]   # "02" == "2"
+    return [] if nums == ["1"] else nums
+
+
+def _word_swapped(na: str, nb: str) -> bool:
+    """True when the two titles differ by a different WORD ('... November' vs '... September'),
+    not by a plural/typo. Such a pair is another title, however close the character ratio is."""
+    ta, tb = na.split(), nb.split()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ta, tb).get_opcodes():
+        if tag == "replace" and i2 - i1 == 1 and j2 - j1 == 1:
+            a, b = ta[i1], tb[j1]
+            if a.isalpha() and b.isalpha() and min(len(a), len(b)) >= 3 \
+                    and difflib.SequenceMatcher(None, a, b).ratio() < 0.7:
+                return True
+    return False
+
+
 def similarity(a: Any, b: Any) -> float:
+    """0..1. Different episode/part numbers ('Anal 9' vs 'Anal') or a swapped word never count as a close match."""
     na, nb = norm(a), norm(b)
     if not na or not nb:
         return 0.0
     if na == nb or compact(a) == compact(b):
         return 1.0
-    return difflib.SequenceMatcher(None, na, nb).ratio()
+    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    if _numbers(na) != _numbers(nb) or _word_swapped(na, nb):
+        return min(ratio, 0.85)
+    return ratio
 
 
 def safe_url(v: Any) -> str:
@@ -191,6 +219,60 @@ def performers_match(label: str, hit: dict) -> bool:
     return all(norm(n) in have for n in names)
 
 
+def _hit_strip_names(hit: dict) -> list[str]:
+    """Performers and site names credited on the hit (normalised), longest first."""
+    names = []
+    for p in hit.get("performers") or []:
+        if isinstance(p, dict):
+            parent = p.get("parent") if isinstance(p.get("parent"), dict) else {}
+            for n in (p.get("name"), parent.get("name")):
+                if n and norm(n) and norm(n) not in names:
+                    names.append(norm(n))
+    for n in site_names(hit):
+        if norm(n) and norm(n) not in names:
+            names.append(norm(n))
+    return sorted(names, key=len, reverse=True)
+
+
+def _drop_name(tokens: list[str], name: str, from_end: bool) -> Optional[list[str]]:
+    """Remove `name` from the start/end of the token list; spacing-insensitive ('NewGirlPOV' = 'New Girl POV')."""
+    target = compact(name)
+    seq = tokens[::-1] if from_end else tokens
+    acc = ""
+    for i, tok in enumerate(seq):
+        acc = tok + acc if from_end else acc + tok
+        if acc == target:
+            rest = seq[i + 1:]
+            return rest[::-1] if from_end else rest
+        if not (target.endswith(acc) if from_end else target.startswith(acc)):
+            return None
+    return None
+
+
+def perf_stripped_similarity(text: str, hit: dict) -> float:
+    """'Performer Title', 'Site Performer Title' or 'Title Performer': remove performers and the site
+    that are CREDITED ON THIS HIT from the start/end, then compare what is left with the hit title.
+    The rest needs a title of its own (>= 8 characters)."""
+    tokens = norm(text).split()
+    names = _hit_strip_names(hit)
+    for _ in range(5):
+        for n in names:
+            for from_end in (False, True):
+                rest = _drop_name(tokens, n, from_end)
+                if rest is not None and rest != tokens:
+                    tokens = rest
+                    break
+            else:
+                continue
+            break
+        else:
+            break
+    rest = " ".join(tokens)
+    if len(compact(rest)) < 8:
+        return 0.0
+    return similarity(rest, hit.get("title") or "")
+
+
 def score_hit(aq: dict, hit: dict, kind: str) -> float:
     title = hit.get("title") or ""
     best = similarity(aq["q"], title)
@@ -205,6 +287,15 @@ def score_hit(aq: dict, hit: dict, kind: str) -> float:
         if kind == "movie":
             # "Movie 3 - scene text": the DVD the scene belongs to.
             best = max(best, similarity(aq["left"], title) - 0.001)
+    if aq.get("perf") and kind == "scene":
+        # Variant "Performer Title" / "Site Performer Title": performers/site must be credited on the hit.
+        ok = True
+        if aq.get("perfs") and not (performers_match(aq["perfs"], hit) or site_matches(aq["perfs"], hit)):
+            ok = False
+        if aq.get("site") and not site_matches(aq["site"], hit):
+            ok = False
+        if ok:
+            best = max(best, perf_stripped_similarity(aq["q"], hit))
     y = aq.get("year")
     hy = hit_year(hit)
     if y and hy and abs(int(y) - int(hy)) > 1:
@@ -369,23 +460,60 @@ class TpdbClient:
 # Lookup per title
 # ---------------------------------------------------------------------------
 
-def lookup_title(client: TpdbClient, aq: dict, now_iso: str) -> Optional[dict]:
-    """Return a cache record (match/miss), or None when a request failed (retry next run)."""
-    q, failed = aq["q"], False
+def legacy_plan(aq: dict) -> list[tuple[str, str]]:
+    """The requests the first-pass logic makes for one title: (kind, term)."""
     if aq.get("date"):
-        plan = [("scene", "/scenes", q)]
-    elif aq["left"]:
-        plan = [("scene", "/scenes", q), ("movie", "/movies", aq["left"])]
-    else:
-        plan = [("movie", "/movies", q), ("scene", "/scenes", q)]
-    for kind, path, term in plan:
-        data = client.get(path, {"parse": term})
-        if data is None:
-            failed = True
+        return [("scene", aq["q"])]
+    if aq["left"]:
+        return [("scene", aq["q"]), ("movie", aq["left"])]
+    return [("movie", aq["q"]), ("scene", aq["q"])]
+
+
+def plan_of(aq: dict) -> list[tuple[str, str]]:
+    return [tuple(x) for x in aq["plan"]] if aq.get("plan") else legacy_plan(aq)
+
+
+def _plan_key(item: tuple[str, str]) -> tuple[str, str]:
+    return item[0], norm(item[1])
+
+
+def new_variants(aq: dict, variants: list[dict]) -> list[dict]:
+    """Variants that would send at least one request the first pass did not already send
+    (same words = same request, whatever the separators)."""
+    done = {_plan_key(i) for i in legacy_plan(aq)}
+    return [v for v in variants if any(_plan_key(i) not in done for i in plan_of(v))]
+
+
+def lookup_title(client: TpdbClient, aq: dict, now_iso: str, variants: Any = (), skip_base: bool = False) -> Optional[dict]:
+    """Return a cache record (match/miss), or None when a request failed (retry next run).
+
+    variants: extra search specs (adult_names.variants); every hit is judged with the strict
+    pick_confident of the spec that found it. skip_base: the first-pass requests were already
+    asked in an earlier run (retry after better cleaning), so only new requests are sent.
+    """
+    runs: list[tuple[dict, list[tuple[str, str]], str]] = [(aq, legacy_plan(aq), "")]
+    runs += [(v, plan_of(v), str(v.get("label") or "variant")) for v in variants or ()]
+    asked: set = {_plan_key(i) for i in legacy_plan(aq)} if skip_base else set()
+    failed = False
+    for spec, plan, via in runs:
+        if not via and skip_base:
             continue
-        hit = pick_confident(aq, data, kind)
-        if hit:
-            return build_match(hit, kind, score_hit(aq, hit, kind), now_iso)
+        for kind, term in plan:
+            if _plan_key((kind, term)) in asked:
+                continue
+            asked.add(_plan_key((kind, term)))
+            path = "/movies" if kind == "movie" else "/scenes"
+            params = {"parse": term, "q": term} if spec.get("both") else {"parse": term}
+            data = client.get(path, params)
+            if data is None:
+                failed = True
+                continue
+            hit = pick_confident(spec, data, kind)
+            if hit:
+                rec = build_match(hit, kind, score_hit(spec, hit, kind), now_iso)
+                if via:
+                    rec["via"] = via
+                return rec
     if failed:
         return None
     return {"status": "miss", "checkedAt": now_iso}
@@ -478,8 +606,19 @@ def write_titles_file(data_dir: Path, groups: list, is_adult: Callable[[dict], b
     return len(items)
 
 
-def pending_queries(titles: dict, cache_titles: dict, now: datetime) -> list[dict]:
-    """Unique queries still to ask: never asked first (newest stream id first), then expired misses/matches."""
+def known_sites(cache_titles: dict) -> frozenset:
+    """Site names of the matches so far (compact): lets 'KnownSite Performer Title' be split."""
+    return N.known_site_set(r.get("site") for r in cache_titles.values()
+                            if isinstance(r, dict) and r.get("status") == "match" and r.get("site"))
+
+
+def pending_queries(titles: dict, cache_titles: dict, now: datetime, sites: Optional[frozenset] = None) -> list[dict]:
+    """Unique queries still to ask, in this order:
+    1. never asked (newest stream id first),
+    2. misses of an older cleaning version whose better search variants send NEW requests
+       (retried once, only the new requests: skip_base),
+    3. expired misses/matches (30 / 180 days).
+    Each query carries `variants` (extra search specs) for the lookup."""
     best: dict[str, tuple] = {}
     for key, name in titles.items():
         aq = adult_query(name)
@@ -490,19 +629,30 @@ def pending_queries(titles: dict, cache_titles: dict, now: datetime) -> list[dic
         except ValueError:
             sid = 0
         if aq["key"] not in best or sid > best[aq["key"]][0]:
-            best[aq["key"]] = (sid, aq)
-    fresh, retry = [], []
-    for k, (sid, aq) in best.items():
+            best[aq["key"]] = (sid, aq, name)
+    if sites is None:
+        sites = known_sites(cache_titles)
+    fresh, upgrade, retry = [], [], []
+    for k, (sid, aq, name) in best.items():
         rec = cache_titles.get(k)
         if not rec:
-            fresh.append((sid, aq))
-        elif rec.get("status") == "miss" and is_expired(rec.get("checkedAt"), now, MISS_RETRY_DAYS):
-            retry.append((parse_iso(rec.get("checkedAt")) or now, aq))
-        elif rec.get("status") == "match" and is_expired(rec.get("checkedAt"), now, MATCH_REFRESH_DAYS):
-            retry.append((parse_iso(rec.get("checkedAt")) or now, aq))
+            fresh.append((sid, dict(aq, variants=N.variants(name, sites))))
+            continue
+        status = rec.get("status")
+        stamp = parse_iso(rec.get("checkedAt")) or now
+        if status == "miss" and int(rec.get("clean") or 1) < CLEAN_VERSION:
+            nv = new_variants(aq, N.variants(name, sites))
+            if nv:
+                upgrade.append((stamp, dict(aq, variants=nv, skip_base=True)))
+                continue
+        if status == "miss" and is_expired(rec.get("checkedAt"), now, MISS_RETRY_DAYS):
+            retry.append((stamp, dict(aq, variants=N.variants(name, sites))))
+        elif status == "match" and is_expired(rec.get("checkedAt"), now, MATCH_REFRESH_DAYS):
+            retry.append((stamp, dict(aq, variants=N.variants(name, sites))))
     fresh.sort(key=lambda x: -x[0])
+    upgrade.sort(key=lambda x: x[0])
     retry.sort(key=lambda x: x[0])
-    return [aq for _, aq in fresh] + [aq for _, aq in retry]
+    return [aq for _, aq in fresh] + [aq for _, aq in upgrade] + [aq for _, aq in retry]
 
 
 def env_float(name: str, default: float) -> float:
@@ -576,7 +726,8 @@ def update_status(data_dir: Path, publish: bool = True) -> Path:
 
 
 def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbClient] = None,
-             now: Optional[datetime] = None, stashdb_client=None, stashdb_token: Optional[str] = None) -> dict:
+             now: Optional[datetime] = None, stashdb_client=None, stashdb_token: Optional[str] = None,
+             fansdb_client=None, fansdb_token: Optional[str] = None) -> dict:
     """Never raises. Returns counts.
 
     StashDB is only initialised from STASHDB_API_KEY in the production path
@@ -584,9 +735,11 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
     never hit the live API. Pass stashdb_client or stashdb_token to exercise it.
     An empty stashdb_token skips the fallback (same as a missing secret).
     """
-    stats = {"pending": 0, "asked": 0, "matched": 0, "missed": 0, "failed": 0, "requests": 0, "stopped": "",
+    stats = {"pending": 0, "upgraded": 0, "asked": 0, "matched": 0, "missed": 0, "failed": 0, "requests": 0, "stopped": "",
              "stashdbPending": 0, "stashdbAsked": 0, "stashdbMatched": 0, "stashdbMissed": 0,
-             "stashdbFailed": 0, "stashdbRequests": 0, "stashdbStopped": ""}
+             "stashdbFailed": 0, "stashdbRequests": 0, "stashdbStopped": "",
+             "fansdbPending": 0, "fansdbAsked": 0, "fansdbMatched": 0, "fansdbMissed": 0,
+             "fansdbFailed": 0, "fansdbRequests": 0, "fansdbStopped": ""}
     data_dir = Path(data_dir)
     cache: Optional[dict] = None
     now_iso = ""
@@ -626,11 +779,19 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
                 for aq in todo:
                     if client.left() <= 0:
                         raise StopRun("cap")
-                    rec = lookup_title(client, aq, now_iso)
+                    rec = lookup_title(client, aq, now_iso, variants=aq.get("variants") or (),
+                                       skip_base=bool(aq.get("skip_base")))
                     stats["asked"] += 1
+                    if aq.get("skip_base"):
+                        stats["upgraded"] += 1
                     if rec is None:
                         stats["failed"] += 1
                         continue
+                    rec["clean"] = CLEAN_VERSION
+                    old = cache["titles"].get(aq["key"])
+                    if rec["status"] == "miss" and isinstance(old, dict) and isinstance(old.get("fallback"), dict):
+                        # keep what the fallback sources already tried; they retry with the new variants
+                        rec["fallback"] = old["fallback"]
                     if rec["status"] == "match":
                         try:
                             fill_performer_images(client, rec, cache["performers"], now, now_iso)
@@ -648,7 +809,8 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
             stats["requests"] = client.calls
             save_cache(data_dir, cache, now_iso)
             total_match = sum(1 for r in cache["titles"].values() if r.get("status") == "match")
-            log(f"Fertig: {stats['asked']} gefragt, {stats['matched']} Treffer, {stats['missed']} ohne Treffer, "
+            log(f"Fertig: {stats['asked']} gefragt (davon {stats['upgraded']} Wiederholungen mit besserer Bereinigung), "
+                f"{stats['matched']} Treffer, {stats['missed']} ohne Treffer, "
                 f"{stats['failed']} Fehler, {client.calls} Anfragen; im Cache {total_match} Treffer.")
 
         # StashDB fallback: only status=miss (never junk, never unasked pending).
@@ -680,6 +842,37 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
             S.log(f"Fertig: {stats['stashdbAsked']} gefragt, {stats['stashdbMatched']} Treffer, "
                   f"{stats['stashdbMissed']} ohne Treffer, {stats['stashdbFailed']} Fehler, "
                   f"{stashdb_client.calls} Anfragen; im Cache {total_match} Treffer.")
+
+        # Optional third source: FansDB (stash-box, own invite-only key). Only with FANSDB_API_KEY
+        # (or an explicit client/token in tests); whatever is left of the shared budget.
+        if fansdb_client is None:
+            f_token = ""
+            if fansdb_token is not None:
+                f_token = fansdb_token.strip()
+            elif production:
+                f_token = os.environ.get("FANSDB_API_KEY", "").strip()
+                if not f_token:
+                    S.log("FANSDB_API_KEY fehlt – FansDB übersprungen.")
+            if f_token:
+                left, remain = S.remaining_from(stashdb_client or client, max_requests, budget_sec)
+                if left > 0 and remain > 0:
+                    fansdb_client = S.maybe_client(
+                        f_token, left, remain, min_interval,
+                        base=os.environ.get("FANSDB_API_BASE", "").strip() or S.FANSDB_API)
+                else:
+                    S.log("Kein Restbudget für FansDB in diesem Lauf.")
+        if fansdb_client is not None:
+            try:
+                S.run_fallback(cache, titles, fansdb_client, now, now_iso, stats, fb_key="fansdb", stat_prefix="fansdb")
+            except StopRun as e:
+                stats["fansdbStopped"] = str(e)
+                S.log(f"FansDB-Lauf beendet: {e}.")
+            stats["fansdbRequests"] = fansdb_client.calls
+            save_cache(data_dir, cache, now_iso)
+            total_match = sum(1 for r in cache["titles"].values() if r.get("status") == "match")
+            S.log(f"FansDB fertig: {stats['fansdbAsked']} gefragt, {stats['fansdbMatched']} Treffer, "
+                  f"{stats['fansdbMissed']} ohne Treffer, {stats['fansdbFailed']} Fehler, "
+                  f"{fansdb_client.calls} Anfragen; im Cache {total_match} Treffer.")
     except Exception as e:  # never fail the workflow
         stats["stopped"] = f"error {type(e).__name__}"
         log(f"Unerwarteter Fehler ({type(e).__name__}) – bisheriger Stand wird übernommen, Sync bleibt unberührt.")

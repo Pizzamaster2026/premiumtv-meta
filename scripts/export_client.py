@@ -39,6 +39,7 @@ def compact(e):
                 genres=[str(g)[:50] for g in (e.get('genres') or []) if isinstance(g, str)][:5],
                 va=number(e.get('voteAverage'), 10), vc=int(number(e.get('voteCount'), 100000000)),
                 overview=str(e.get('overview') or '')[:1200], poster=image_path(e.get('posterPath')),
+                backdrop=image_path(e.get('backdropPath')),
                 runtime=number(e.get('runtime'), 2000),
                 cast=[{'name': str(c.get('name') or '')[:80], 'id': int(number(c.get('id'), 1000000000)),
                        'photo': image_path(c.get('profilePath') or c.get('photo'))}
@@ -66,7 +67,7 @@ def adult_items(data_dir: Path):
         r = cache.get(aq['key'])
         if not isinstance(r, dict) or r.get('status') != 'match' or not https_url(r.get('poster')):
             continue
-        src = 'scene' if r.get('source') in ('scene', 'stashdb-scene') else 'movie'
+        src = 'scene' if r.get('source') in ('scene', 'stashdb-scene', 'fansdb-scene') else 'movie'
         out[key] = {'adult': True, 'q': aq['key'], 'src': src,
                     'title': str(r.get('title') or '')[:200], 'site': str(r.get('site') or '')[:80],
                     'year': str(r.get('year') or '')[:4] if str(r.get('year') or '')[:4].isdigit() else '',

@@ -100,7 +100,7 @@ jobs:
           done
           bash scripts/git_publish.sh "chore: TMDB-Metadaten aktualisieren" ${files:-data/status.json}
 
-  # Adult covers from ThePornDB, then StashDB for remaining misses
+  # Adult covers from ThePornDB, then StashDB (and FansDB, only with its optional key) for remaining misses
   # (only for titles the sync marks as adult).
   # Separate job so it can never eat into the TMDB time budget. The run stays
   # green (job-level continue-on-error, the script always exits 0), so the
@@ -130,6 +130,8 @@ jobs:
         env:
           TPDB_API_KEY: ${{ secrets.TPDB_API_KEY }}
           STASHDB_API_KEY: ${{ secrets.STASHDB_API_KEY }}
+          # Optional third source (FansDB, stash-box, invite-only key). Missing secret = step skipped.
+          FANSDB_API_KEY: ${{ secrets.FANSDB_API_KEY }}
           # ~1 request per second, cap per run; the rest waits for the next night.
           # Shared with the StashDB fallback (ThePornDB pending first, leftover after).
           TPDB_MIN_INTERVAL_SEC: "1.0"

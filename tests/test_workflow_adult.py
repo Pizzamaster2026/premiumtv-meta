@@ -35,8 +35,10 @@ class AdultJob(unittest.TestCase):
         self.assertIn('continue-on-error: true', tp)
         self.assertIn('${{ secrets.TPDB_API_KEY }}', tp)
         self.assertIn('${{ secrets.STASHDB_API_KEY }}', tp)
+        self.assertIn('${{ secrets.FANSDB_API_KEY }}', tp)   # optional: a missing secret skips FansDB
         self.assertNotRegex(tp, r'echo[^\n]*TPDB_API_KEY')
         self.assertNotRegex(tp, r'echo[^\n]*STASHDB_API_KEY')
+        self.assertNotRegex(tp, r'echo[^\n]*FANSDB_API_KEY')
 
     def test_export_runs_before_commit(self):
         exp = [k for k in self.names if 'Export' in k]
