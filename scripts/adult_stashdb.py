@@ -247,10 +247,11 @@ def stash_terms(aq: dict) -> list[str]:
 
 
 def lookup_title(client: StashdbClient, aq: dict, now_iso: str, variants: Any = (), skip_base: bool = False,
-                 fb_key: str = "stashdb") -> Optional[dict]:
+                 fb_key: str = "stashdb", done_terms: Any = ()) -> Optional[dict]:
     """Match record, miss record (status=miss only; caller writes fallback), or None on error."""
     runs = [(aq, "")] + [(v, str(v.get("label") or "variant")) for v in variants or ()]
     asked: set = {T.norm(aq["q"])} if skip_base else set()
+    asked |= {T.norm(t) for t in (done_terms or ())}
     failed = False
     for spec, via in runs:
         if not via and skip_base:
@@ -309,10 +310,16 @@ def pending_stashdb(titles: dict, cache_titles: dict, now: datetime, fb_key: str
         if stashdb_due(rec, now, fb_key):
             cand = dict(aq, variants=N.variants(name, sites))
         elif st and int(st.get("clean") or 1) < N.CLEAN_VERSION:
-            nv = [v for v in N.variants(name, sites) if any(T.norm(t) != T.norm(aq["q"]) for t in stash_terms(v))]
+            prev_clean = int(st.get("clean") or 1)
+            allv = N.variants(name, sites)
+            if prev_clean >= 2:
+                allv = [v for v in allv if int(v.get("rev", 2)) > prev_clean]
+            done = {T.norm(aq["q"])} | {T.norm(t) for v in N.variants(name, sites)
+                                        if int(v.get("rev", 2)) < prev_clean for t in stash_terms(v)}
+            nv = [v for v in allv if any(T.norm(t) not in done for t in stash_terms(v))]
             if not nv:
                 continue
-            cand = dict(aq, variants=nv, skip_base=True)
+            cand = dict(aq, variants=nv, skip_base=True, done_terms=done)
         else:
             continue
         try:
@@ -386,7 +393,8 @@ def run_fallback(cache: dict, titles: dict, client: StashdbClient, now: datetime
         if client.left() <= 0:
             raise T.StopRun("cap")
         rec = lookup_title(client, aq, now_iso, variants=aq.get("variants") or (),
-                           skip_base=bool(aq.get("skip_base")), fb_key=fb_key)
+                           skip_base=bool(aq.get("skip_base")), fb_key=fb_key,
+                           done_terms=aq.get("done_terms") or ())
         stats[f"{stat_prefix}Asked"] += 1
         if rec is None:
             stats[f"{stat_prefix}Failed"] += 1

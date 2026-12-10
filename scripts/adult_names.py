@@ -23,8 +23,9 @@ import re
 import unicodedata
 from typing import Any, Iterable, Optional
 
-CLEAN_VERSION = 2   # bump when this module learns something new: misses are retried once
-MAX_VARIANTS = 3
+CLEAN_VERSION = 3   # bump when this module learns something new: misses are retried once (3 = round 2, 10.12.2026)
+MAX_VARIANTS = 3          # variants of the first cleaning round
+MAX_VARIANTS_R2 = 3       # extra variants of round 2 (rev=3), added after the first-round ones
 
 _ZERO_WIDTH = re.compile(r"[\u200b\u00a0]")
 _XXX_PREFIX = re.compile(r"^\s*\(\s*XXX\s*-?\s*\)\s*", re.I)
@@ -222,6 +223,114 @@ def _site_prefix(text: str, known: frozenset) -> tuple[str, str]:
     return "", ""
 
 
+# ---------------------------------------------------------------------------
+# Round 2 (clean=3): webcam recordings, catalogue codes, month-named webcam dates,
+# leading catalogue tags, "Full Video" prefixes, trailing performer lists.
+# Acceptance of a hit is NOT decided here (adult_tpdb.score_hit stays strict).
+# ---------------------------------------------------------------------------
+
+_MONTHS = {"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7,
+           "august": 8, "september": 9, "october": 10, "november": 11, "december": 12}
+_MONTH_RX = "|".join(_MONTHS)
+# CB_stella_and_stephan_September-10-2017_08-50-41
+_CB_MONTH = re.compile(
+    r"^CB\s+(?P<names>.+?)\s+(?P<mon>" + _MONTH_RX + r")\s+(?P<d>\d{1,2})\s+(?P<y>20\d{2})"
+    r"(?:\s+\d{1,2}\s+\d{2}\s+\d{2})?\s*$", re.I)
+# CB Stella_And_Stephan №0079 2017-04-30 Live-Show
+_CB_ISO = re.compile(
+    r"^CB\s+(?P<names>.+?)\s+(?:№\s*\d+\s+)?(?P<y>20\d{2})\s+(?P<m>\d{2})\s+(?P<d>\d{2})"
+    r"(?:\s+live\s*show)?\s*$", re.I)
+# JAV / studio catalogue code at the start: ANCI-004, DVH-428, BUR-132, DANDY-047
+_CODE_HEAD = re.compile(r"^(?P<code>[A-Z]{2,6}-\d{2,4})\s+(?P<rest>\S.*)$")
+# catalogue tags in front of a release name: "MAS Bangbus.17.12.20.x", "PF BTS ..."
+_TAG_HEAD = re.compile(r"^(?:MAS|PF)\s+(?=\S)")
+_FULLVIDEO_HEAD = re.compile(r"^full\s+video\s+(?=\S)", re.I)
+# "Title Scene 4. BO, Performer, Performer" (the performer list was cut together with the scene marker)
+_SCENE_CAST = re.compile(r"^(?P<title>.+?)\s+(?:scene|szene)\s*\.?\s*\d+\s*\.?\s*,?\s*BO\b[\s,.]*(?P<cast>.*)$", re.I)
+
+
+def _iso(y: Any, m: Any, d: Any) -> str:
+    try:
+        y, m, d = int(y), int(m), int(d)
+    except (TypeError, ValueError):
+        return ""
+    if not (1 <= m <= 12 and 1 <= d <= 31):
+        return ""
+    return f"{y:04d}-{m:02d}-{d:02d}"
+
+
+def _dated_spec(site: str, date: str, rest: str, label: str) -> dict:
+    site_term = re.sub(r"\s+", "", site)
+    rest_term = ".".join(rest.split())
+    yy = date[2:4] + "." + date[5:7] + "." + date[8:10]
+    term = f"{site_term}.{yy}" + (f".{rest_term}" if rest_term else "")
+    return {"q": f"{site} {rest}".strip(), "year": "", "left": site, "right": rest, "date": date,
+            "plan": [("scene", term)], "label": label, "rev": 3}
+
+
+def round2_variants(name: Any, known_sites: frozenset = frozenset()) -> list[dict]:
+    """Extra search specs of cleaning round 2 (each has rev=3)."""
+    raw = _ZERO_WIDTH.sub(" ", str(name or ""))
+    raw = _XXX_PREFIX.sub("", raw, count=1)
+    p = prep(name)
+    text = p["text"]
+    out: list[dict] = []
+
+    # 1) webcam recordings "CB_<names>_<Month>-<DD>-<YYYY>_<time>" / "CB <names> №0079 <date> Live-Show":
+    #    search the performer names; a hit only counts if it has that exact date AND names the performers.
+    wtext = _tidy(re.sub(r"[_\-]+", " ", raw))
+    m = _CB_MONTH.match(wtext)
+    if m:
+        date = _iso(m.group("y"), _MONTHS[m.group("mon").lower()], m.group("d"))
+    else:
+        m = _CB_ISO.match(wtext)
+        date = _iso(m.group("y"), m.group("m"), m.group("d")) if m else ""
+    if m and date:
+        names = re.sub(r"\s*№\s*\d+\s*$", "", m.group("names")).strip()
+        if len(compact(names)) >= 6:
+            out.append({"q": names, "year": "", "left": "", "right": names, "date": "", "perf": True,
+                        "perfs": names, "exact_date": date, "plan": [("scene", names)], "both": True,
+                        "label": "webcam", "rev": 3, "require_perfs": True})
+
+    # 2) catalogue code in front: search the words after the code (code-only names stay untouched)
+    m = _CODE_HEAD.match(text)
+    if m:
+        rest = _tidy(m.group("rest"))
+        t = _SCENE_CUT.sub("", rest, count=1)
+        rest = _tidy(t) if len(t.strip()) >= 3 else rest
+        if (len(rest.split()) >= 2 and len(compact(rest)) >= 8
+                and not re.match(r"(?i)^(?:scene|szene)\b", rest)):
+            out.append(_spec(rest, p["year"], label="code", rev=3))
+
+    # 3) leading catalogue tag "MAS"/"PF" before a release name -> release-name (site + date) search
+    if _TAG_HEAD.match(text):
+        stripped = _TAG_HEAD.sub("", text, count=1)
+        d = dated(_edge_noise(stripped, p["cut"]))
+        if d:
+            out.append(_dated_spec(d["site"], d["date"], d["rest"], "tag-dated"))
+        elif len(compact(stripped)) >= 8:
+            out.append(_spec(stripped, p["year"], label="tag", rev=3))
+
+    # 4) "Full Video ..." / "Full.Video...." prefix
+    if _FULLVIDEO_HEAD.match(text):
+        stripped = _FULLVIDEO_HEAD.sub("", text, count=1)
+        stripped = _edge_noise(stripped, p["cut"])
+        if len(compact(stripped)) >= 8:
+            out.append(_spec(stripped, p["year"], label="fullvideo", rev=3))
+
+    # 5) "Title Scene 4. BO, Performer, ..." -> title, performers must be credited on the hit
+    m = _SCENE_CAST.match(raw.replace("_", " "))
+    if m and m.group("cast").strip():
+        title = _tidy(m.group("title"))
+        cast = [x.strip() for x in re.split(r"\s*,\s*", m.group("cast")) if x.strip() and x.strip().upper() != "BO"]
+        cast = [x for x in cast if not re.fullmatch(r"(?i)guy|girl|boy", x)]
+        if cast and len(compact(title)) >= 6 and len(title.split()) >= 2 and not re.match(r"^[A-Z]{2,6}-\d{2,4}$", title):
+            out.append({"q": title, "year": p["year"], "left": "", "right": title, "date": "", "perf": True,
+                        "perfs": " & ".join(cast), "plan": [("scene", title)], "both": True,
+                        "label": "scene-cast", "rev": 3, "require_perfs": True})
+    return out
+
+
 def variants(name: Any, known_sites: frozenset = frozenset()) -> list[dict]:
     """Extra search specs (best first, at most MAX_VARIANTS), not yet deduplicated against the
     first-pass plan (adult_tpdb does that, per request)."""
@@ -259,12 +368,23 @@ def variants(name: Any, known_sites: frozenset = frozenset()) -> list[dict]:
         camel = split_camel(text)
         if camel != text and len(text.split()) <= 3:   # longer names are studio + performer, not one title
             out.append(_spec(camel, year, label="camel"))
-    res, seen = [], set()
-    for v in out:
-        k = (norm(v["q"]), norm(v["left"]), v["date"], bool(v.get("perf")), norm(v.get("site", "")),
-             tuple(v.get("plan") or ()))
-        if k in seen:
-            continue
-        seen.add(k)
-        res.append(v)
-    return res[:MAX_VARIANTS]
+    def dedupe(items: list[dict], limit: int, res: list[dict], seen: set) -> None:
+        for v in items:
+            if len(res) >= limit:
+                return
+            k = (norm(v["q"]), norm(v["left"]), v["date"], bool(v.get("perf")), norm(v.get("site", "")),
+                 tuple(v.get("plan") or ()))
+            if k in seen:
+                continue
+            seen.add(k)
+            res.append(v)
+
+    res: list[dict] = []
+    seen: set = set()
+    dedupe(out, MAX_VARIANTS, res, seen)
+    try:
+        extra = round2_variants(name, known_sites)
+    except Exception:  # never break the nightly run
+        extra = []
+    dedupe(extra, MAX_VARIANTS + MAX_VARIANTS_R2, res, seen)
+    return res

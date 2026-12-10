@@ -296,6 +296,14 @@ def score_hit(aq: dict, hit: dict, kind: str) -> float:
             ok = False
         if ok:
             best = max(best, perf_stripped_similarity(aq["q"], hit))
+    if aq.get("require_perfs"):
+        # Round-2 variants built from performer names / performer lists: the hit must credit them.
+        if kind != "scene" or not aq.get("perfs") or not performers_match(aq["perfs"], hit):
+            return 0.0
+    if aq.get("exact_date"):
+        # Webcam recordings: the recording date must be the release date of the hit, exactly.
+        if str(hit.get("date") or "")[:10] != aq["exact_date"]:
+            return 0.0
     y = aq.get("year")
     hy = hit_year(hit)
     if y and hy and abs(int(y) - int(hy)) > 1:
@@ -477,14 +485,26 @@ def _plan_key(item: tuple[str, str]) -> tuple[str, str]:
     return item[0], norm(item[1])
 
 
-def new_variants(aq: dict, variants: list[dict]) -> list[dict]:
+def new_variants(aq: dict, variants: list[dict], done_extra: Any = ()) -> list[dict]:
     """Variants that would send at least one request the first pass did not already send
-    (same words = same request, whatever the separators)."""
-    done = {_plan_key(i) for i in legacy_plan(aq)}
+    (same words = same request, whatever the separators). done_extra: requests of earlier
+    cleaning rounds that were already sent (round-2 retry of a miss marked clean=2)."""
+    done = {_plan_key(i) for i in legacy_plan(aq)} | set(done_extra)
     return [v for v in variants if any(_plan_key(i) not in done for i in plan_of(v))]
 
 
-def lookup_title(client: TpdbClient, aq: dict, now_iso: str, variants: Any = (), skip_base: bool = False) -> Optional[dict]:
+def earlier_round_keys(name: Any, sites: frozenset, since_rev: int) -> set:
+    """Request keys of the variants that cleaning rounds before `since_rev` produced."""
+    out = set()
+    if since_rev >= 3:
+        for v in N.variants(name, sites):
+            if int(v.get("rev", 2)) < since_rev:
+                out |= {_plan_key(i) for i in plan_of(v)}
+    return out
+
+
+def lookup_title(client: TpdbClient, aq: dict, now_iso: str, variants: Any = (), skip_base: bool = False,
+                 done_keys: Any = ()) -> Optional[dict]:
     """Return a cache record (match/miss), or None when a request failed (retry next run).
 
     variants: extra search specs (adult_names.variants); every hit is judged with the strict
@@ -494,6 +514,7 @@ def lookup_title(client: TpdbClient, aq: dict, now_iso: str, variants: Any = (),
     runs: list[tuple[dict, list[tuple[str, str]], str]] = [(aq, legacy_plan(aq), "")]
     runs += [(v, plan_of(v), str(v.get("label") or "variant")) for v in variants or ()]
     asked: set = {_plan_key(i) for i in legacy_plan(aq)} if skip_base else set()
+    asked |= set(done_keys or ())
     failed = False
     for spec, plan, via in runs:
         if not via and skip_base:
@@ -640,10 +661,16 @@ def pending_queries(titles: dict, cache_titles: dict, now: datetime, sites: Opti
             continue
         status = rec.get("status")
         stamp = parse_iso(rec.get("checkedAt")) or now
-        if status == "miss" and int(rec.get("clean") or 1) < CLEAN_VERSION:
-            nv = new_variants(aq, N.variants(name, sites))
+        prev_clean = int(rec.get("clean") or 1)
+        if status == "miss" and prev_clean < CLEAN_VERSION:
+            allv = N.variants(name, sites)
+            if prev_clean >= 2:
+                # round 1 variants were already sent: only variants of the newer round
+                allv = [v for v in allv if int(v.get("rev", 2)) > prev_clean]
+            nv = new_variants(aq, allv, earlier_round_keys(name, sites, prev_clean))
             if nv:
-                upgrade.append((stamp, dict(aq, variants=nv, skip_base=True)))
+                upgrade.append((stamp, dict(aq, variants=nv, skip_base=True,
+                                            done_keys=earlier_round_keys(name, sites, prev_clean))))
                 continue
         if status == "miss" and is_expired(rec.get("checkedAt"), now, MISS_RETRY_DAYS):
             retry.append((stamp, dict(aq, variants=N.variants(name, sites))))
@@ -780,7 +807,8 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
                     if client.left() <= 0:
                         raise StopRun("cap")
                     rec = lookup_title(client, aq, now_iso, variants=aq.get("variants") or (),
-                                       skip_base=bool(aq.get("skip_base")))
+                                       skip_base=bool(aq.get("skip_base")),
+                                       done_keys=aq.get("done_keys") or ())
                     stats["asked"] += 1
                     if aq.get("skip_base"):
                         stats["upgraded"] += 1

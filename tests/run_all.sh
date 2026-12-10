@@ -25,6 +25,8 @@ echo "== adult covers StashDB fallback (mocked API) =="
 python3 test_adult_stashdb.py
 echo "== adult names: cleaning, variants, strict acceptance, one-time retry (mocked API) =="
 python3 test_adult_names.py
+echo "== adult names round 2 (clean=3) =="
+python3 test_adult_round2.py
 echo "== adult job: commit/push robustness (local git only) =="
 bash ./test_git_publish.sh
 echo "== adult job: workflow structure =="
