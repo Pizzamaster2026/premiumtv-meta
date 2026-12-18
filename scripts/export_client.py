@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline client cache exporter. No secrets, network, TMDB or provider calls.
+"""Client cache exporter. export() stays offline. In GitHub Actions the CLI
+also refreshes the public Manager poster index. No TMDB or provider calls.
 
 Three hash-partitioned maps: provider IDs, exact titles, compact TMDB entries.
 Content-addressed chunks + last-written manifest prevent mixed generations.
@@ -50,17 +51,93 @@ def compact(e):
 def https_url(s):
     return s if isinstance(s, str) and re.fullmatch(r'https://[A-Za-z0-9.-]+/[^\s"\'<>]{1,480}', s) else ''
 
+# Manager covers are confined to adult-titles.json. Never use an arbitrary
+# remote URL or an ID without its matching source title. The Manager shortens
+# q to 200 Java UTF-16 code units. Save only its digest in the fallback file.
+COVER_ROOT = 'https://raw.githubusercontent.com/Pizzamaster2026/premiumtv-news/main/covers/'
+
+def title_digest(name):
+    if not isinstance(name, str) or not name.strip():
+        return ''
+    return hashlib.sha256(name.encode('utf-16-le', 'surrogatepass')[:400]).hexdigest()
+
+def allowed_image(k, f):
+    return (isinstance(k, str) and re.fullmatch(r'(premiumtv|one):(movie|series):[0-9]{1,20}', k)
+            and isinstance(f, str) and re.fullmatch(k.replace(':', '_') + r'-[a-z0-9]{1,32}\.jpg', f))
+
+def manager_index(raw):
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or doc.get('version') != 1 or not isinstance(doc.get('items'), dict):
+        raise ValueError('invalid cover index')
+    if len(doc['items']) > 2000:
+        raise ValueError('oversized cover index')
+    out = {}
+    for k, v in doc['items'].items():
+        if isinstance(v, dict) and allowed_image(k, v.get('file')) and title_digest(v.get('q')):
+            out[k] = {'file': v['file'], 'titleHash': title_digest(v['q'])}
+    return out
+
+def refresh_manager_index(data_dir):
+    """CLI only. No account data, provider calls, API keys or image downloads."""
+    import urllib.request
+    limit = 4 * 1024 * 1024
+    for attempt in range(2):
+        try:
+            url = COVER_ROOT + 'index.json?t=' + str(time.time_ns())
+            with urllib.request.urlopen(url, timeout=12) as reply:
+                raw = reply.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError('oversized cover index')
+            items = manager_index(raw)
+        except (OSError, ValueError, RecursionError):
+            if not attempt:
+                time.sleep(1)
+            continue
+        out = data_dir / 'client-v1'
+        out.mkdir(exist_ok=True)
+        tmp = out / 'manager-covers.tmp'
+        tmp.write_bytes(encode(items))
+        tmp.replace(out / 'manager-covers.json')
+        print('Manager cover index:', len(items))
+        return
+    print('::warning::Cover index unavailable. Keeping previous verified data.')
+
+def manual_posters(data_dir, titles, out):
+    try:
+        own = json.loads((data_dir / 'client-v1' / 'manager-covers.json').read_bytes())
+    except (OSError, ValueError):
+        return
+    if not isinstance(own, dict):
+        return
+    for k, v in own.items():
+        name = titles.get(k)
+        if (not isinstance(v, dict) or not allowed_image(k, v.get('file'))
+                or not title_digest(name) or title_digest(name) != v.get('titleHash')):
+            continue
+        q = norm(name)[:200].strip()
+        if not q:
+            continue
+        entry = out.setdefault(k, {'adult': True, 'q': q, 'src': 'manager',
+                                   'title': '', 'overview': '', 'site': '', 'year': '',
+                                   'performers': [], 'backdrop': ''})
+        # Replace artwork only. Keep the rest of the matched adult metadata.
+        entry.update(poster=COVER_ROOT + v['file'], manual=True, q=q)
+
 def adult_items(data_dir: Path):
-    """Adult covers (TPDB) by provider ID. Separate map 'adult': only behind the PIN, never in
-    screensaver/recommendations. Missing/broken input files simply give no adult map."""
+    """Only for the age-gated adult map. Manual posters also work without TPDB."""
+    try:
+        titles = json.loads((data_dir/'adult-titles.json').read_text()).get('items') or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(titles, dict):
+        return {}
     try:
         from adult_tpdb import adult_query
-        titles = json.loads((data_dir/'adult-titles.json').read_text()).get('items') or {}
         cache = json.loads((data_dir/'adult-tpdb.json').read_text()).get('titles') or {}
     except (OSError, ValueError, AttributeError, ImportError):
-        return {}
+        cache = {}
     out = {}
-    for key, name in titles.items():
+    for key, name in (titles.items() if isinstance(cache, dict) and cache else ()):
         if not re.fullmatch(r'(premiumtv|one):(movie|series):[0-9]+', str(key)):
             continue
         aq = adult_query(name)
@@ -75,6 +152,7 @@ def adult_items(data_dir: Path):
                     'overview': str(r.get('overview') or '')[:600],
                     'performers': [{'name': str(p.get('name') or '')[:80], 'photo': https_url(p.get('image'))}
                                    for p in (r.get('performers') or [])[:6] if isinstance(p, dict) and p.get('name')]}
+    manual_posters(data_dir, titles, out)
     return out
 
 
@@ -310,5 +388,11 @@ def export(data_dir: Path):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(); p.add_argument('--data-dir', type=Path, default=Path('data'))
-    result = export(p.parse_args().data_dir)
+    import os
+    p.add_argument('--refresh-manager-covers', action='store_true')
+    args = p.parse_args()
+    if args.refresh_manager_covers or (os.getenv('GITHUB_ACTIONS') == 'true' and
+            os.getenv('GITHUB_REPOSITORY', '').lower() == 'pizzamaster2026/premiumtv-meta'):
+        refresh_manager_index(args.data_dir)
+    result = export(args.data_dir)
     print(json.dumps(result['counts']))
