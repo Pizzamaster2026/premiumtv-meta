@@ -123,6 +123,9 @@ def manual_posters(data_dir, titles, out):
         # Replace artwork only. Keep the rest of the matched adult metadata.
         entry.update(poster=COVER_ROOT + v['file'], manual=True, q=q)
 
+FALLBACK_SOURCES = ('tpdb-performer', 'stashdb-performer', 'tmdb-adult')
+
+
 def adult_items(data_dir: Path):
     """Only for the age-gated adult map. Manual posters also work without TPDB."""
     try:
@@ -142,9 +145,15 @@ def adult_items(data_dir: Path):
             continue
         aq = adult_query(name)
         r = cache.get(aq['key'])
-        if not isinstance(r, dict) or r.get('status') != 'match' or not https_url(r.get('poster')):
+        fb_src = ''
+        if isinstance(r, dict) and r.get('status') != 'match':
+            # Performer-photo / TMDB-adult fallback cover stored next to a scene miss.
+            cf = r.get('coverFallback')
+            if isinstance(cf, dict) and cf.get('status') == 'match' and cf.get('source') in FALLBACK_SOURCES:
+                r, fb_src = cf, cf['source']
+        if not isinstance(r, dict) or (r.get('status') != 'match' and not fb_src) or not https_url(r.get('poster')):
             continue
-        src = 'scene' if r.get('source') in ('scene', 'stashdb-scene', 'fansdb-scene') else 'movie'
+        src = fb_src or ('scene' if r.get('source') in ('scene', 'stashdb-scene', 'fansdb-scene') else 'movie')
         out[key] = {'adult': True, 'q': aq['key'], 'src': src,
                     'title': str(r.get('title') or '')[:200], 'site': str(r.get('site') or '')[:80],
                     'year': str(r.get('year') or '')[:4] if str(r.get('year') or '')[:4].isdigit() else '',

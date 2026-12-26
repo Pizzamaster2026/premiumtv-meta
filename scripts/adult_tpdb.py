@@ -590,7 +590,9 @@ def load_cache(data_dir: Path) -> dict:
         doc = {}
     return {"version": CACHE_VERSION,
             "titles": doc.get("titles") if isinstance(doc.get("titles"), dict) else {},
-            "performers": doc.get("performers") if isinstance(doc.get("performers"), dict) else {}}
+            "performers": doc.get("performers") if isinstance(doc.get("performers"), dict) else {},
+            # performer-photo lookups of the cover fallback (adult_cover_fallback.py)
+            "performerPhotos": doc.get("performerPhotos") if isinstance(doc.get("performerPhotos"), dict) else {}}
 
 
 def save_cache(data_dir: Path, cache: dict, now_iso: str) -> Path:
@@ -598,6 +600,8 @@ def save_cache(data_dir: Path, cache: dict, now_iso: str) -> Path:
     doc = {"version": CACHE_VERSION, "updatedAt": now_iso,
            "titles": dict(sorted(cache["titles"].items())),
            "performers": dict(sorted(cache["performers"].items()))}
+    if cache.get("performerPhotos"):
+        doc["performerPhotos"] = dict(sorted(cache["performerPhotos"].items()))
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     tmp.replace(path)
@@ -625,6 +629,12 @@ def write_titles_file(data_dir: Path, groups: list, is_adult: Callable[[dict], b
     tmp.write_text(json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     tmp.replace(path)
     return len(items)
+
+
+def keep_cover_fallback(old: Any, rec: dict) -> None:
+    """A TPDB re-check that is still a miss keeps an earlier performer/TMDB fallback cover."""
+    if isinstance(old, dict) and isinstance(old.get("coverFallback"), dict) and "coverFallback" not in rec:
+        rec["coverFallback"] = old["coverFallback"]
 
 
 def known_sites(cache_titles: dict) -> frozenset:
@@ -705,10 +715,15 @@ def coverage(data_dir: Path) -> dict:
         unique[aq["key"]] = aq
     with_cover = no_match = pending = 0
     for aq in unique.values():
+        rec = cache_titles.get(aq["key"])
+        cf = rec.get("coverFallback") if isinstance(rec, dict) else None
+        if isinstance(rec, dict) and rec.get("status") != "match" and isinstance(cf, dict) \
+                and cf.get("status") == "match" and safe_url(cf.get("poster")):
+            with_cover += 1  # performer-photo / TMDB-adult fallback cover
+            continue
         if junk_query(aq):
             no_match += 1
             continue
-        rec = cache_titles.get(aq["key"])
         st = rec.get("status") if isinstance(rec, dict) else None
         if st == "match":
             with_cover += 1
@@ -754,13 +769,18 @@ def update_status(data_dir: Path, publish: bool = True) -> Path:
 
 def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbClient] = None,
              now: Optional[datetime] = None, stashdb_client=None, stashdb_token: Optional[str] = None,
-             fansdb_client=None, fansdb_token: Optional[str] = None) -> dict:
+             fansdb_client=None, fansdb_token: Optional[str] = None,
+             cover_fallbacks: Optional[bool] = None, fallback_clients: Optional[dict] = None) -> dict:
     """Never raises. Returns counts.
 
     StashDB is only initialised from STASHDB_API_KEY in the production path
     (neither a TPDB client nor a TPDB token was passed in). Tests therefore
     never hit the live API. Pass stashdb_client or stashdb_token to exercise it.
     An empty stashdb_token skips the fallback (same as a missing secret).
+
+    Cover fallbacks (performer photo, TMDB adult) run last in the production path.
+    Tests that pass a client/token do not run them unless cover_fallbacks=True;
+    fallback_clients may inject mocked clients (perf_tpdb, perf_stash, tmdb).
     """
     stats = {"pending": 0, "upgraded": 0, "asked": 0, "matched": 0, "missed": 0, "failed": 0, "requests": 0, "stopped": "",
              "stashdbPending": 0, "stashdbAsked": 0, "stashdbMatched": 0, "stashdbMissed": 0,
@@ -820,6 +840,8 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
                     if rec["status"] == "miss" and isinstance(old, dict) and isinstance(old.get("fallback"), dict):
                         # keep what the fallback sources already tried; they retry with the new variants
                         rec["fallback"] = old["fallback"]
+                    if rec["status"] == "miss":
+                        keep_cover_fallback(old, rec)
                     if rec["status"] == "match":
                         try:
                             fill_performer_images(client, rec, cache["performers"], now, now_iso)
@@ -901,6 +923,19 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
             S.log(f"FansDB fertig: {stats['fansdbAsked']} gefragt, {stats['fansdbMatched']} Treffer, "
                   f"{stats['fansdbMissed']} ohne Treffer, {stats['fansdbFailed']} Fehler, "
                   f"{fansdb_client.calls} Anfragen; im Cache {total_match} Treffer.")
+
+        # Cover fallbacks: performer photo (TPDB/StashDB), then TMDB include_adult.
+        # Only titles that are still unmatched. Own small budget; never fails the job.
+        if cache is not None and (cover_fallbacks if cover_fallbacks is not None else production):
+            try:
+                import adult_cover_fallback as F
+                injected = dict(fallback_clients or {})
+                stats["coverFallback"] = F.run_fallbacks(
+                    data_dir, cache, titles, now, now_iso, production=production,
+                    tpdb_scene_client=client, stash_scene_client=stashdb_client,
+                    fans_scene_client=fansdb_client, **injected)
+            except Exception as e:
+                log(f"Cover-Fallbacks übersprungen ({type(e).__name__}).")
     except Exception as e:  # never fail the workflow
         stats["stopped"] = f"error {type(e).__name__}"
         log(f"Unerwarteter Fehler ({type(e).__name__}) – bisheriger Stand wird übernommen, Sync bleibt unberührt.")

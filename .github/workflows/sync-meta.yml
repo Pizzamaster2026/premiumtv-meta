@@ -132,11 +132,17 @@ jobs:
           STASHDB_API_KEY: ${{ secrets.STASHDB_API_KEY }}
           # Optional third source (FansDB, stash-box, invite-only key). Missing secret = step skipped.
           FANSDB_API_KEY: ${{ secrets.FANSDB_API_KEY }}
+          # Cover fallbacks after the scene sources: performer photo (TPDB/StashDB), then
+          # TMDB movie search with include_adult=true. Missing TMDB_API_KEY = TMDB step skipped.
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           # ~1 request per second, cap per run; the rest waits for the next night.
           # Shared with the StashDB fallback (ThePornDB pending first, leftover after).
           TPDB_MIN_INTERVAL_SEC: "1.0"
           TPDB_MAX_REQUESTS: "1500"
           TPDB_BUDGET_MIN: "28"
+          # Own small budget for the cover fallbacks (runs after the shared scene budget).
+          ADULT_FALLBACK_MAX_REQUESTS: "400"
+          ADULT_FALLBACK_BUDGET_MIN: "3"
           # Update data/status.json (and the live 'status' branch) for the Manager bar.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SYNC_STATUS_BRANCH: status
