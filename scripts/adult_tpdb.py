@@ -43,6 +43,14 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from title import clean  # noqa: E402
 import adult_names as N  # noqa: E402
 
+# `python3 scripts/adult_tpdb.py` loads this file as __main__. Without this alias,
+# `import adult_tpdb` inside adult_stashdb.py / adult_cover_fallback.py would load a
+# second copy of this module, and the StopRun they raise would not be caught by
+# `except StopRun` here (run 52026203278: FansDB budget stop escaped as
+# "Unerwarteter Fehler (StopRun)" and skipped the cover fallbacks).
+if __name__ == "__main__":
+    sys.modules.setdefault("adult_tpdb", sys.modules["__main__"])
+
 CLEAN_VERSION = N.CLEAN_VERSION
 
 API_BASE = "https://api.theporndb.net"
@@ -55,6 +63,10 @@ PERFORMER_RETRY_DAYS = 60
 DEFAULT_MIN_INTERVAL = 1.0
 DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_BUDGET_MIN = 28.0
+# FansDB gets at most this many minutes per run (FANSDB_BUDGET_MIN), and never more
+# than what is left of the shared TPDB_BUDGET_MIN. When it is spent, FansDB stops
+# cleanly and the cover fallbacks (performer photo, TMDB adult) still run.
+DEFAULT_FANSDB_BUDGET_MIN = 5.0
 THRESHOLD = 0.9
 TIE_DELTA = 0.02
 PERFORMERS_MAX = 6
@@ -388,6 +400,15 @@ def build_match(hit: dict, kind: str, score: float, now_iso: str) -> dict:
 
 class StopRun(Exception):
     """Stop this run (auth error, too many errors, cap or budget)."""
+
+
+def stop_run_types() -> tuple:
+    """StopRun classes to catch: this module's, plus adult_tpdb.StopRun if that is a separate copy."""
+    types_: list = [StopRun]
+    other = getattr(sys.modules.get("adult_tpdb"), "StopRun", None)
+    if isinstance(other, type) and issubclass(other, BaseException) and other not in types_:
+        types_.append(other)
+    return tuple(types_)
 
 
 class TpdbClient:
@@ -883,7 +904,7 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
         if stashdb_client is not None:
             try:
                 S.run_fallback(cache, titles, stashdb_client, now, now_iso, stats)
-            except StopRun as e:
+            except stop_run_types() as e:
                 stats["stashdbStopped"] = str(e)
                 S.log(f"Lauf beendet: {e}.")
             stats["stashdbRequests"] = stashdb_client.calls
@@ -905,6 +926,9 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
                     S.log("FANSDB_API_KEY fehlt – FansDB übersprungen.")
             if f_token:
                 left, remain = S.remaining_from(stashdb_client or client, max_requests, budget_sec)
+                fans_cap = env_float("FANSDB_BUDGET_MIN", DEFAULT_FANSDB_BUDGET_MIN) * 60
+                if fans_cap > 0:
+                    remain = min(remain, fans_cap)
                 if left > 0 and remain > 0:
                     fansdb_client = S.maybe_client(
                         f_token, left, remain, min_interval,
@@ -912,9 +936,16 @@ def run_step(data_dir: Path, token: Optional[str] = None, client: Optional[TpdbC
                 else:
                     S.log("Kein Restbudget für FansDB in diesem Lauf.")
         if fansdb_client is not None:
+            # Also cap a client that was passed in (tests); harmless for the one created above.
+            fans_cap = env_float("FANSDB_BUDGET_MIN", DEFAULT_FANSDB_BUDGET_MIN) * 60
+            if fans_cap > 0 and hasattr(fansdb_client, "_deadline") and hasattr(fansdb_client, "_clock"):
+                try:
+                    fansdb_client._deadline = min(fansdb_client._deadline, fansdb_client._clock() + fans_cap)
+                except Exception:
+                    pass
             try:
                 S.run_fallback(cache, titles, fansdb_client, now, now_iso, stats, fb_key="fansdb", stat_prefix="fansdb")
-            except StopRun as e:
+            except stop_run_types() as e:
                 stats["fansdbStopped"] = str(e)
                 S.log(f"FansDB-Lauf beendet: {e}.")
             stats["fansdbRequests"] = fansdb_client.calls

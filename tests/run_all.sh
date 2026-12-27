@@ -29,6 +29,8 @@ echo "== adult names round 2 (clean=3) =="
 python3 test_adult_round2.py
 echo "== adult cover fallbacks: performer photo + TMDB adult (mocked API) =="
 python3 test_adult_cover_fallback.py
+echo "== adult covers: FansDB time cap, fallbacks still run (mocked API) =="
+python3 test_fansdb_time_cap.py
 echo "== adult job: commit/push robustness (local git only) =="
 bash ./test_git_publish.sh
 echo "== adult job: workflow structure =="

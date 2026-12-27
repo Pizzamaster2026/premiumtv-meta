@@ -140,6 +140,9 @@ jobs:
           TPDB_MIN_INTERVAL_SEC: "1.0"
           TPDB_MAX_REQUESTS: "1500"
           TPDB_BUDGET_MIN: "28"
+          # FansDB: at most 5 minutes per run (and never more than the shared rest),
+          # so the cover fallbacks below run in every run.
+          FANSDB_BUDGET_MIN: "5"
           # Own small budget for the cover fallbacks (runs after the shared scene budget).
           ADULT_FALLBACK_MAX_REQUESTS: "400"
           ADULT_FALLBACK_BUDGET_MIN: "3"
