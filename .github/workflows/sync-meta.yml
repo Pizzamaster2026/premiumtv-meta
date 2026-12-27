@@ -95,7 +95,7 @@ jobs:
           # races, our fresh output wins a conflict, a final failure turns this step red.
           git add -u data/
           files=""
-          for f in data/index.json data/status.json data/adult-titles.json data/meta.json data/meta-*.json; do
+          for f in data/index.json data/status.json data/adult-titles.json data/meta.json data/meta-*.json data/recent-covers.json data/recent-covers-seen.json; do
             if [ -e "$f" ]; then files="$files $f"; fi
           done
           bash scripts/git_publish.sh "chore: TMDB-Metadaten aktualisieren" ${files:-data/status.json}
@@ -169,7 +169,7 @@ jobs:
         run: |
           paths="data/adult-tpdb.json data/status.json"
           if [ "${{ steps.export.outcome }}" = "success" ]; then
-            paths="$paths data/client-v1"
+            paths="$paths data/client-v1 data/recent-covers.json data/recent-covers-seen.json"
           else
             echo "::warning::Kunden-Export fehlgeschlagen – nur TPDB-Cache und Status werden übernommen."
           fi

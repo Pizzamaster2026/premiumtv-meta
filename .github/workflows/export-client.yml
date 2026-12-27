@@ -32,4 +32,4 @@ jobs:
         env:
           PUBLISH_REGEN: python3 scripts/export_client.py --data-dir data
         run: |
-          bash scripts/git_publish.sh 'chore: publish compact customer metadata cache' data/client-v1
+          bash scripts/git_publish.sh 'chore: publish compact customer metadata cache' data/client-v1 data/recent-covers.json data/recent-covers-seen.json

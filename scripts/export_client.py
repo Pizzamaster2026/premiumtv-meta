@@ -7,7 +7,7 @@ Content-addressed chunks + last-written manifest prevent mixed generations.
 Old chunks are retained for 35 days for offline clients/CDN manifests.
 """
 from __future__ import annotations
-import argparse, hashlib, json, math, re, time, unicodedata
+import argparse, hashlib, sys, json, math, re, time, unicodedata
 from pathlib import Path
 from title import names_equivalent
 
@@ -405,3 +405,11 @@ if __name__ == '__main__':
         refresh_manager_index(args.data_dir)
     result = export(args.data_dir)
     print(json.dumps(result['counts']))
+    # Recent covers feed for the Manager ("Neu gefunden"). Never breaks the export.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import recent_covers
+        feed = recent_covers.build(args.data_dir)
+        print('recent covers:', json.dumps(feed['counts']))
+    except Exception as exc:  # keep the customer cache publish independent
+        print('::warning::recent-covers.json not updated:', type(exc).__name__, exc)

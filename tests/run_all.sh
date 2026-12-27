@@ -35,4 +35,6 @@ echo "== adult job: commit/push robustness (local git only) =="
 bash ./test_git_publish.sh
 echo "== adult job: workflow structure =="
 python3 test_workflow_adult.py
+echo "== recent covers feed for the Manager (fixtures only) =="
+python3 test_recent_covers.py
 echo "ALL OK"
